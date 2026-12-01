@@ -1,0 +1,285 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userPath(userId) {
+      return /databases/$(database)/documents/users/$(userId);
+    }
+
+    function hasRole(role) {
+      return signedIn()
+        && exists(userPath(request.auth.uid))
+        && get(userPath(request.auth.uid)).data.role == role;
+    }
+
+    function isAdmin() {
+      return hasRole('admin');
+    }
+
+    function isTeacher() {
+      return hasRole('teacher');
+    }
+
+    function coursePath(courseId) {
+      return /databases/$(database)/documents/courses/$(courseId);
+    }
+
+    function teacherOwnsCourse(courseId) {
+      return isTeacher()
+        && exists(coursePath(courseId))
+        && get(coursePath(courseId)).data.teacherId == request.auth.uid;
+    }
+
+    function studentIsEnrolled(courseId, studentId) {
+      return exists(coursePath(courseId))
+        && get(coursePath(courseId)).data.studentIds.hasAny([studentId]);
+    }
+
+    function ownsProfile(userId) {
+      return signedIn() && request.auth.uid == userId;
+    }
+
+    match /users/{userId} {
+      allow get: if ownsProfile(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if ownsProfile(userId)
+        && request.resource.data.role == 'student'
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.keys().hasAll(['email', 'displayName', 'role', 'createdAt'])
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.keys().hasOnly([
+          'email',
+          'displayName',
+          'studentId',
+          'phone',
+          'role',
+          'createdAt'
+        ]);
+      allow update: if (
+        ownsProfile(userId)
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['displayName', 'phone'])
+      ) || (
+        isAdmin()
+        && userId != request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role'])
+        && request.resource.data.role in ['student', 'teacher', 'admin']
+      );
+      allow delete: if false;
+    }
+
+    match /courses/{courseId} {
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.teacherId == request.auth.uid)
+        || (signedIn() && resource.data.studentIds.hasAny([request.auth.uid]));
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasAll([
+          'title',
+          'code',
+          'description',
+          'teacherId',
+          'teacherName',
+          'studentIds',
+          'students',
+          'createdAt',
+          'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'title',
+          'code',
+          'description',
+          'teacherId',
+          'teacherName',
+          'studentIds',
+          'students',
+          'createdAt',
+          'updatedAt'
+        ])
+        && request.resource.data.title is string
+        && request.resource.data.code is string
+        && request.resource.data.teacherId is string
+        && request.resource.data.studentIds is list
+        && request.resource.data.students is list
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isAdmin()
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    match /assignments/{assignmentId} {
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.teacherId == request.auth.uid)
+        || (signedIn() && resource.data.studentIds.hasAny([request.auth.uid]));
+      allow create: if isTeacher()
+        && request.resource.data.keys().hasAll([
+          'title',
+          'description',
+          'courseId',
+          'courseName',
+          'teacherId',
+          'studentIds',
+          'students',
+          'dueAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && request.resource.data.teacherId == request.auth.uid
+        && request.resource.data.title is string
+        && request.resource.data.description is string
+        && request.resource.data.dueAt is string
+        && request.resource.data.studentIds is list
+        && teacherOwnsCourse(request.resource.data.courseId)
+        && request.resource.data.studentIds
+          == get(coursePath(request.resource.data.courseId)).data.studentIds
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isTeacher()
+        && resource.data.teacherId == request.auth.uid
+        && request.resource.data.teacherId == request.auth.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.courseId == resource.data.courseId
+        && teacherOwnsCourse(resource.data.courseId)
+        && request.resource.data.studentIds
+          == get(coursePath(resource.data.courseId)).data.studentIds;
+      allow delete: if false;
+
+      match /submissions/{studentId} {
+        function assignmentPath() {
+          return /databases/$(database)/documents/assignments/$(assignmentId);
+        }
+
+        function teacherOwnsAssignment() {
+          return isTeacher()
+            && exists(assignmentPath())
+            && get(assignmentPath()).data.teacherId == request.auth.uid;
+        }
+
+        function enrolledStudent() {
+          return signedIn()
+            && studentId == request.auth.uid
+            && exists(assignmentPath())
+            && get(assignmentPath()).data.studentIds.hasAny([studentId]);
+        }
+
+        allow get: if isAdmin() || teacherOwnsAssignment() || enrolledStudent();
+        allow list: if isAdmin() || teacherOwnsAssignment();
+        allow create: if enrolledStudent()
+          && request.resource.data.keys().hasAll(['content', 'submittedAt', 'updatedAt'])
+          && request.resource.data.keys().hasOnly([
+            'content',
+            'submittedAt',
+            'updatedAt'
+          ])
+          && request.resource.data.content is string
+          && request.resource.data.content.size() > 0
+          && request.resource.data.submittedAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if enrolledStudent()
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['content', 'submittedAt', 'updatedAt'])
+          && request.resource.data.content is string
+          && request.resource.data.content.size() > 0
+          && request.resource.data.submittedAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if false;
+      }
+    }
+
+    match /grades/{gradeId} {
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.studentId == request.auth.uid)
+        || (signedIn() && resource.data.teacherId == request.auth.uid);
+      allow create: if isTeacher()
+        && request.resource.data.teacherId == request.auth.uid
+        && request.resource.data.score is number
+        && request.resource.data.score >= 0
+        && request.resource.data.score <= 100
+        && teacherOwnsCourse(request.resource.data.courseId)
+        && studentIsEnrolled(
+          request.resource.data.courseId,
+          request.resource.data.studentId
+        );
+      allow update: if isTeacher()
+        && resource.data.teacherId == request.auth.uid
+        && request.resource.data.teacherId == request.auth.uid
+        && request.resource.data.score is number
+        && request.resource.data.score >= 0
+        && request.resource.data.score <= 100
+        && request.resource.data.courseId == resource.data.courseId
+        && request.resource.data.studentId == resource.data.studentId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && teacherOwnsCourse(resource.data.courseId)
+        && studentIsEnrolled(resource.data.courseId, resource.data.studentId);
+      allow delete: if isTeacher() && resource.data.teacherId == request.auth.uid;
+    }
+
+    match /attendance/{recordId} {
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.studentId == request.auth.uid)
+        || (signedIn() && resource.data.teacherId == request.auth.uid);
+      allow create, update: if isTeacher()
+        && request.resource.data.teacherId == request.auth.uid
+        && request.resource.data.date is string
+        && request.resource.data.date.size() == 10
+        && request.resource.data.status in ['present', 'absent', 'late']
+        && teacherOwnsCourse(request.resource.data.courseId)
+        && studentIsEnrolled(
+          request.resource.data.courseId,
+          request.resource.data.studentId
+        )
+        && request.resource.data.updatedAt == request.time
+        && (
+          !('createdAt' in request.resource.data)
+          || request.resource.data.createdAt == request.time
+          || request.resource.data.createdAt == resource.data.createdAt
+        );
+      allow delete: if isTeacher() && resource.data.teacherId == request.auth.uid;
+    }
+
+    match /schedules/{scheduleId} {
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.teacherId == request.auth.uid)
+        || (signedIn() && resource.data.studentIds.hasAny([request.auth.uid]));
+      allow create, update: if isAdmin()
+        && request.resource.data.title is string
+        && request.resource.data.startAt is string
+        && request.resource.data.endAt is string
+        && exists(coursePath(request.resource.data.courseId))
+        && request.resource.data.teacherId
+          == get(coursePath(request.resource.data.courseId)).data.teacherId
+        && request.resource.data.studentIds
+          == get(coursePath(request.resource.data.courseId)).data.studentIds
+        && request.resource.data.updatedAt == request.time
+        && (
+          !('createdAt' in request.resource.data)
+          || request.resource.data.createdAt == request.time
+          || request.resource.data.createdAt == resource.data.createdAt
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /notices/{noticeId} {
+      allow read: if signedIn();
+      allow create: if isAdmin()
+        && request.resource.data.title is string
+        && request.resource.data.body is string
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isAdmin()
+        && request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+  }
+}
